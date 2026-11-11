@@ -1,7 +1,7 @@
 group: ${training_group:${curriculum_learning}}
 name: ${group}-${now:%Y%m%d-%H%M%S}
 output_dir: outputs/${name}
-model_base_name: bert-base-uncased
+model_base_name: neuralmind/bert-base-portuguese-cased
 model_revision: null
 dataset_revision: null
 full_determinism: true
