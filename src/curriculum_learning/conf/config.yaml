@@ -1,5 +1,5 @@
-group: baseline
-name: ${group}-${now:%Y%m%d-%H%M%S-%z}
+group: ${training_group:${curriculum_learning}}
+name: ${group}-${now:%Y%m%d-%H%M%S}
 output_dir: outputs/${name}
 model_base_name: bert-base-uncased
 model_revision: null
@@ -18,3 +18,9 @@ complexity_metric: pragmatic_deletion_bzip2
 higher_is_harder: true
 num_levels: 3
 save_total_limit: 2
+report_wandb: true
+
+hydra:
+  run:
+    # Keep Hydra logs in the same folder as the model and checkpoints.
+    dir: ${project_path:${output_dir}}

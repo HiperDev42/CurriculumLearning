@@ -1,39 +1,35 @@
-import argparse
-from pathlib import Path
 from typing import Any, cast
 
 import hydra
 from dotenv import load_dotenv
 from omegaconf import DictConfig, OmegaConf
 
+from curriculum_learning.config import (
+    PROJECT_ROOT,
+    resolve_project_path,
+    training_group,
+)
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--env-file",
-        type=Path,
-        default=None,
-        help="Optional path to a .env file to load before training.",
-    )
-    args, _ = parser.parse_known_args()
-    return args
+# Hydra resolves `hydra.run.dir` before `main` runs, so values that it depends
+# on (`group`, `output_dir`) must come from resolvers, not from code in `main`.
+OmegaConf.register_new_resolver("training_group", training_group, replace=True)
+OmegaConf.register_new_resolver(
+    "project_path", lambda path: str(resolve_project_path(path)), replace=True
+)
 
 
-@hydra.main(version_base="1.3", config_path="conf", config_name="config")
+@hydra.main(
+    version_base="1.3",
+    config_path="pkg://curriculum_learning.conf",
+    config_name="config",
+)
 def main(cfg: DictConfig) -> None:
-    args = parse_args()
-    project_root = Path(__file__).resolve().parents[2]
-    env_file = args.env_file or project_root / ".env"
-    load_dotenv(env_file)
+    load_dotenv(PROJECT_ROOT / ".env")
 
     from curriculum_learning.train import TrainingConfig, run_training
 
     values = cast(dict[str, Any], OmegaConf.to_container(cfg, resolve=True))
-
-    output_dir = Path(values["output_dir"])
-    if not output_dir.is_absolute():
-        output_dir = project_root / output_dir
-    values["output_dir"] = output_dir
+    values["output_dir"] = resolve_project_path(values["output_dir"])
     training_config = TrainingConfig(**values)
 
     run_training(training_config)

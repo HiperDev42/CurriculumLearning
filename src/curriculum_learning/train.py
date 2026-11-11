@@ -3,7 +3,7 @@ import logging
 import platform
 import sys
 from dataclasses import asdict, dataclass
-from functools import cache
+from functools import cache, partial
 from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -11,8 +11,11 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
-from curriculum_learning.config import WANDB_PROJECT_NAME
-from curriculum_learning.curriculum import CurriculumTrainer
+from curriculum_learning.config import WANDB_PROJECT_NAME, training_group
+from curriculum_learning.curriculum import (
+    CurriculumTrainer,
+    assign_difficulty_levels,
+)
 from curriculum_learning.data import (
     calculate_difficulty,
     heuristic_functions,
@@ -55,9 +58,13 @@ class TrainingConfig:
     higher_is_harder: bool = True
     num_levels: int = 3
     save_total_limit: int = 2
+    report_wandb: bool = True
 
 
-def run_training(config: TrainingConfig, report_wandb: bool = True) -> "Trainer":
+def run_training(
+    config: TrainingConfig,
+    report_wandb: bool | None = None,
+) -> "Trainer":
     from transformers import (
         AutoModelForSequenceClassification,
         AutoTokenizer,
@@ -70,6 +77,10 @@ def run_training(config: TrainingConfig, report_wandb: bool = True) -> "Trainer"
 
     import wandb
 
+    if report_wandb is None:
+        report_wandb = config.report_wandb
+
+    config.group = training_group(config.curriculum_learning)
     config.output_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Training output will be saved to %s", config.output_dir)
     config_values = asdict(config)
@@ -85,6 +96,28 @@ def run_training(config: TrainingConfig, report_wandb: bool = True) -> "Trainer"
         num_labels=2,
     )
     base_dataset = load_base_dataset(config.dataset_revision)
+    heuristic_fn = heuristic_functions[config.heuristic_fn]
+
+    def difficulty_levels_for(split: str) -> np.ndarray:
+        split_dataset = base_dataset[split]
+        difficulty = calculate_difficulty(
+            cast(pd.DataFrame, split_dataset.to_pandas()),
+            heuristic_fn=heuristic_fn,
+            metric_name=config.complexity_metric,
+            heuristic_name=config.heuristic_fn,
+            dataset_fingerprint=split_dataset._fingerprint,
+            cache_dir=config.output_dir.parent / ".cache" / "difficulty",
+            seed=config.seed,
+        )
+        return assign_difficulty_levels(
+            difficulty,
+            num_levels=config.num_levels,
+            higher_is_harder=config.higher_is_harder,
+        )
+
+    validation_levels = difficulty_levels_for("validation")
+    test_levels = difficulty_levels_for("test")
+
     tokenizer = AutoTokenizer.from_pretrained(
         config.model_base_name,
         revision=config.model_revision,
@@ -166,7 +199,11 @@ def run_training(config: TrainingConfig, report_wandb: bool = True) -> "Trainer"
             higher_is_harder=config.higher_is_harder,
             eval_dataset=validation_dataset,
             data_collator=data_collator,
-            compute_metrics=compute_metrics,
+            compute_metrics=partial(
+                compute_metrics,
+                difficulty_levels=validation_levels,
+                num_levels=config.num_levels,
+            ),
         )
     else:
         logger.info("Using standard training")
@@ -176,14 +213,27 @@ def run_training(config: TrainingConfig, report_wandb: bool = True) -> "Trainer"
             train_dataset=train_dataset,
             eval_dataset=validation_dataset,
             data_collator=data_collator,
-            compute_metrics=compute_metrics,
+            compute_metrics=partial(
+                compute_metrics,
+                difficulty_levels=validation_levels,
+                num_levels=config.num_levels,
+            ),
         )
 
     try:
         trainer.train()
         trainer.save_model(str(config.output_dir))
         tokenizer.save_pretrained(config.output_dir)
-        test_metrics = trainer.evaluate(test_dataset, metric_key_prefix="test")
+        validation_compute_metrics = trainer.compute_metrics
+        trainer.compute_metrics = partial(
+            compute_metrics,
+            difficulty_levels=test_levels,
+            num_levels=config.num_levels,
+        )
+        try:
+            test_metrics = trainer.evaluate(test_dataset, metric_key_prefix="test")
+        finally:
+            trainer.compute_metrics = validation_compute_metrics
         summary = {
             "best_model_path": str(config.output_dir.resolve()),
             "best_checkpoint": trainer.state.best_model_checkpoint,
@@ -220,7 +270,11 @@ def run_training(config: TrainingConfig, report_wandb: bool = True) -> "Trainer"
             wandb.finish()
 
 
-def compute_metrics(eval_pred):
+def compute_metrics(
+    eval_pred,
+    difficulty_levels: np.ndarray | None = None,
+    num_levels: int = 0,
+):
     logits, labels = eval_pred
     logger.debug("Computing evaluation metrics for %d predictions", len(labels))
     predictions = np.argmax(logits, axis=-1)
@@ -245,5 +299,21 @@ def compute_metrics(eval_pred):
         "accuracy": accuracy_result["accuracy"],
         "roc_auc": auc_result["roc_auc"],
     }
+    if difficulty_levels is not None:
+        if len(difficulty_levels) != len(labels):
+            raise ValueError(
+                "Difficulty levels and evaluation predictions have different "
+                f"lengths ({len(difficulty_levels)} != {len(labels)})"
+            )
+        for level in range(num_levels):
+            level_mask = difficulty_levels == level
+            if not np.any(level_mask):
+                raise ValueError(
+                    f"Evaluation difficulty level {level} contains no examples"
+                )
+            metrics[f"accuracy_level_{level}"] = float(
+                np.mean(predictions[level_mask] == labels[level_mask])
+            )
+
     logger.debug("Computed evaluation metrics: %s", metrics)
     return metrics

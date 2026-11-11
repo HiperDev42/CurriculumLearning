@@ -9,6 +9,31 @@ from transformers import Trainer
 logger = logging.getLogger(__name__)
 
 
+def assign_difficulty_levels(
+    difficulty: pd.Series,
+    num_levels: int,
+    higher_is_harder: bool = True,
+) -> np.ndarray:
+    """Split examples into balanced ranks, with level 0 as the easiest."""
+    if num_levels < 1:
+        raise ValueError(f"num_levels must be >= 1, got {num_levels}")
+    if num_levels > len(difficulty):
+        raise ValueError(
+            f"num_levels ({num_levels}) must be <= number of rows ({len(difficulty)})"
+        )
+
+    scores = difficulty.to_numpy(dtype=float)
+    if not higher_is_harder:
+        scores = -scores
+
+    # Stable sorting breaks tied scores by the examples' original order.
+    order = np.argsort(scores, kind="stable")
+    levels = np.empty(len(scores), dtype=np.int64)
+    for level, chunk in enumerate(np.array_split(order, num_levels)):
+        levels[chunk] = level
+    return levels
+
+
 class CurriculumSampler(Sampler):
     """Sampler that restricts training to progressively harder difficulty levels.
 
@@ -60,24 +85,7 @@ class CurriculumSampler(Sampler):
     def _assign_levels(
         difficulty: pd.Series, num_levels: int, higher_is_harder: bool
     ) -> np.ndarray:
-        if num_levels > len(difficulty):
-            raise ValueError(
-                f"num_levels ({num_levels}) must be <= number of rows "
-                f"({len(difficulty)})"
-            )
-
-        scores = difficulty.to_numpy(dtype=float)
-        if not higher_is_harder:
-            scores = -scores
-
-        # Stable sort keeps tied scores in original (id) order instead of
-        # grouping them together, so the equal-size cut below is deterministic.
-        order = np.argsort(scores, kind="stable")
-
-        levels = np.empty(len(scores), dtype=np.int64)
-        for level, chunk in enumerate(np.array_split(order, num_levels)):
-            levels[chunk] = level
-        return levels
+        return assign_difficulty_levels(difficulty, num_levels, higher_is_harder)
 
     @staticmethod
     def _build_stage_epoch_counts(num_epochs: int, num_levels: int) -> list[int]:
