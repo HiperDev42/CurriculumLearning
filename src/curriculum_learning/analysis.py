@@ -29,7 +29,15 @@ class PredictionResult:
 
 
 def get_best_checkpoint(model_dir: Path) -> Path:
+    """Find the directory holding a run's best model.
+
+    A finished run (one with ``training_summary.json``) saved its best model in
+    the run directory itself; this works even if the run folder was moved.
+    Interrupted runs fall back to the best checkpoint recorded by the Trainer.
+    """
     summary_path = model_dir / "training_summary.json"
+    if summary_path.exists() and (model_dir / "config.json").exists():
+        return model_dir
     if summary_path.exists():
         with summary_path.open() as summary_file:
             best_model_path = json.load(summary_file).get("best_model_path")

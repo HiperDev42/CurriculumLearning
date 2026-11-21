@@ -1,8 +1,9 @@
 import json
 import logging
 import platform
+import shutil
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import cache, partial
 from importlib.metadata import version
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
-from curriculum_learning.config import WANDB_PROJECT_NAME, training_group
+from curriculum_learning.config import wandb_project_name
 from curriculum_learning.curriculum import (
     CurriculumTrainer,
     assign_difficulty_levels,
@@ -24,7 +25,7 @@ from curriculum_learning.data import (
 )
 
 if TYPE_CHECKING:
-    from transformers import Trainer
+    from transformers import Trainer, TrainingArguments
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ class TrainingConfig:
     learning_rate: float = 2e-5
     train_batch_size: int = 8
     eval_batch_size: int = 8
-    num_train_epochs: int = 3
+    num_train_epochs: int = 15
     seed: int = 42
 
     curriculum_learning: bool = False
@@ -59,12 +60,38 @@ class TrainingConfig:
     num_levels: int = 3
     save_total_limit: int = 2
     report_wandb: bool = True
+    resume: bool = False
+    keep_checkpoints: bool = False
+
+
+# Fields that may differ when resuming: everything else must match the
+# interrupted run so the resumed run is the same experiment.
+RESUME_MUTABLE_FIELDS = {"resume", "report_wandb", "keep_checkpoints"}
+
+
+def check_resumable_config(config_path: Path, config_values: dict[str, Any]) -> None:
+    if not config_path.exists():
+        raise FileNotFoundError(f"Cannot resume: {config_path} does not exist")
+    with config_path.open() as config_file:
+        saved_values = json.load(config_file)
+    differences = {
+        key: (saved_values.get(key), value)
+        for key, value in config_values.items()
+        if key not in RESUME_MUTABLE_FIELDS and saved_values.get(key) != value
+    }
+    if differences:
+        details = ", ".join(
+            f"{key}: saved={saved!r} now={now!r}"
+            for key, (saved, now) in differences.items()
+        )
+        raise ValueError(f"Cannot resume with a different configuration ({details})")
 
 
 def run_training(
     config: TrainingConfig,
     report_wandb: bool | None = None,
 ) -> "Trainer":
+    import wandb
     from transformers import (
         AutoModelForSequenceClassification,
         AutoTokenizer,
@@ -74,18 +101,30 @@ def run_training(
         TrainingArguments,
         set_seed,
     )
-
-    import wandb
+    from transformers.trainer_utils import get_last_checkpoint
 
     if report_wandb is None:
         report_wandb = config.report_wandb
 
-    config.group = training_group(config.curriculum_learning)
     config.output_dir.mkdir(parents=True, exist_ok=True)
     logger.info("Training output will be saved to %s", config.output_dir)
     config_values = asdict(config)
     config_values["output_dir"] = str(config.output_dir)
-    with (config.output_dir / "training_config.json").open("w") as config_file:
+    config_path = config.output_dir / "training_config.json"
+    last_checkpoint = get_last_checkpoint(str(config.output_dir))
+    if config.resume:
+        if last_checkpoint is None:
+            raise FileNotFoundError(
+                f"Cannot resume: no checkpoint found in {config.output_dir}"
+            )
+        check_resumable_config(config_path, config_values)
+        logger.info("Resuming training from %s", last_checkpoint)
+    elif last_checkpoint is not None:
+        raise FileExistsError(
+            f"{config.output_dir} already has checkpoints; pass resume=true to "
+            "continue that run or choose another name/output_dir"
+        )
+    with config_path.open("w") as config_file:
         json.dump(config_values, config_file, indent=2)
 
     set_seed(config.seed, deterministic=config.full_determinism)
@@ -134,13 +173,23 @@ def run_training(
     test_dataset = tokenize_dataset(base_dataset["test"], tokenizer)
 
     if report_wandb:
-        wandb.init(
-            project=WANDB_PROJECT_NAME,
+        # Keep the W&B run id next to the model so a resumed run continues the
+        # same W&B run instead of creating a second one.
+        run_id_path = config.output_dir / "wandb_run_id.txt"
+        run_id = (
+            run_id_path.read_text().strip()
+            if config.resume and run_id_path.exists()
+            else None
+        )
+        run = wandb.init(
+            project=wandb_project_name(),
             name=config.name,
             group=config.group,
             config=config_values,
-            resume="never",
+            id=run_id,
+            resume="allow" if run_id else "never",
         )
+        run_id_path.write_text(run.id)
 
     training_args = TrainingArguments(
         output_dir=str(config.output_dir),
@@ -221,9 +270,13 @@ def run_training(
         )
 
     try:
-        trainer.train()
+        trainer.train(resume_from_checkpoint=last_checkpoint if config.resume else None)
+        # `load_best_model_at_end` has restored the best checkpoint's weights:
+        # the run directory itself holds the best model from here on, so it
+        # can be loaded after this process exits even if checkpoints rotate.
         trainer.save_model(str(config.output_dir))
         tokenizer.save_pretrained(config.output_dir)
+        trainer.save_state()
         validation_compute_metrics = trainer.compute_metrics
         trainer.compute_metrics = partial(
             compute_metrics,
@@ -231,14 +284,83 @@ def run_training(
             num_levels=config.num_levels,
         )
         try:
-            test_metrics = trainer.evaluate(test_dataset, metric_key_prefix="test")
+            # `predict` keeps the per-example outputs that `evaluate` discards;
+            # logging its metrics keeps the W&B/Trainer history unchanged.
+            test_output = trainer.predict(test_dataset, metric_key_prefix="test")
         finally:
             trainer.compute_metrics = validation_compute_metrics
+        test_metrics = dict(test_output.metrics or {})
+        trainer.log(test_metrics)
+
+        # Selection-free reference: the last epoch's model on the test set.
+        # Choosing the best of many epochs on a small validation set is noisy;
+        # a conclusion that also holds for the final model does not depend on
+        # that choice.
+        # The latest checkpoint is always kept by the rotation.
+        final_checkpoint = config.output_dir / f"checkpoint-{trainer.state.global_step}"
+        if trainer.state.best_global_step == trainer.state.global_step:
+            final_logits = test_output.predictions
+            final_test_metrics = {
+                key.replace("test_", "final_test_", 1): value
+                for key, value in test_metrics.items()
+                if key.startswith("test_")
+            }
+        else:
+            if not final_checkpoint.is_dir():
+                raise FileNotFoundError(
+                    f"Final checkpoint not found: {final_checkpoint}"
+                )
+            final_logits, final_test_metrics = evaluate_checkpoint(
+                final_checkpoint,
+                training_args,
+                data_collator,
+                test_dataset,
+                test_levels,
+                config.num_levels,
+                metric_key_prefix="final_test",
+            )
+        trainer.log(final_test_metrics)
+
+        save_test_predictions(
+            config.output_dir / "test_predictions.csv",
+            base_dataset["test"]["sentence_pair_id"],
+            test_output.predictions,
+            test_output.label_ids,
+            test_levels,
+            final_logits=final_logits,
+        )
+        best_validation_metrics = next(
+            (
+                entry
+                for entry in trainer.state.log_history
+                if entry.get("step") == trainer.state.best_global_step
+                and f"eval_{training_args.metric_for_best_model}" in entry
+            ),
+            None,
+        )
+        train_metrics = next(
+            (
+                entry
+                for entry in reversed(trainer.state.log_history)
+                if "train_runtime" in entry
+            ),
+            None,
+        )
         summary = {
+            "name": config.name,
+            "group": config.group,
             "best_model_path": str(config.output_dir.resolve()),
             "best_checkpoint": trainer.state.best_model_checkpoint,
+            "best_global_step": trainer.state.best_global_step,
+            "best_epoch": (
+                best_validation_metrics.get("epoch")
+                if best_validation_metrics
+                else None
+            ),
             "best_metric": trainer.state.best_metric,
             "metric_for_best_model": training_args.metric_for_best_model,
+            "best_validation_metrics": best_validation_metrics,
+            "train_metrics": train_metrics,
             "seed": config.seed,
             "model_revision": config.model_revision,
             "resolved_model_revision": getattr(model.config, "_commit_hash", None),
@@ -261,13 +383,107 @@ def run_training(
                 },
             },
             "test_metrics": test_metrics,
+            "final_checkpoint": str(final_checkpoint),
+            "final_test_metrics": final_test_metrics,
         }
         with (config.output_dir / "training_summary.json").open("w") as summary_file:
             json.dump(summary, summary_file, indent=2)
+        if not config.keep_checkpoints:
+            remove_checkpoints(config.output_dir)
         return trainer
     finally:
         if report_wandb:
             wandb.finish()
+
+
+def evaluate_checkpoint(
+    checkpoint: Path,
+    training_args: "TrainingArguments",
+    data_collator,
+    dataset,
+    difficulty_levels: np.ndarray,
+    num_levels: int,
+    metric_key_prefix: str,
+) -> tuple[np.ndarray, dict[str, float]]:
+    """Predict ``dataset`` with a saved checkpoint, outside the training run."""
+    from transformers import AutoModelForSequenceClassification, Trainer
+
+    logger.info("Evaluating %s", checkpoint)
+    model = AutoModelForSequenceClassification.from_pretrained(checkpoint)
+    # Prediction only: no evaluation/saving schedule, no reporting (the
+    # caller logs the metrics to the training run).
+    prediction_args = replace(
+        training_args,
+        eval_strategy="no",
+        save_strategy="no",
+        load_best_model_at_end=False,
+        report_to=[],
+    )
+    trainer = Trainer(
+        model=model,
+        args=prediction_args,
+        data_collator=data_collator,
+        compute_metrics=partial(
+            compute_metrics,
+            difficulty_levels=difficulty_levels,
+            num_levels=num_levels,
+        ),
+    )
+    output = trainer.predict(dataset, metric_key_prefix=metric_key_prefix)
+    return np.asarray(output.predictions), dict(output.metrics or {})
+
+
+def remove_checkpoints(output_dir: Path) -> None:
+    """Delete a finished run's Trainer checkpoints.
+
+    They are only needed to resume an interrupted run (each one also holds the
+    optimizer state, ~1.3 GB for a BERT base model). Once the run finished, the
+    best model, tokenizer and trainer state are saved in ``output_dir``.
+    """
+    for checkpoint in sorted(output_dir.glob("checkpoint-*")):
+        if (
+            checkpoint.is_dir()
+            and checkpoint.name.removeprefix("checkpoint-").isdigit()
+        ):
+            shutil.rmtree(checkpoint)
+            logger.info("Removed checkpoint %s", checkpoint)
+
+
+def softmax(logits: np.ndarray) -> np.ndarray:
+    shifted_logits = logits - np.max(logits, axis=-1, keepdims=True)
+    probabilities = np.exp(shifted_logits)
+    return probabilities / np.sum(probabilities, axis=-1, keepdims=True)
+
+
+def save_test_predictions(
+    path: Path,
+    sentence_pair_ids,
+    logits,
+    labels,
+    difficulty_levels: np.ndarray,
+    final_logits=None,
+) -> None:
+    """Save per-example test outputs so results can be re-analysed later.
+
+    ``prediction`` comes from the best (validation-selected) model and
+    ``prediction_final`` from the last epoch's model.
+    """
+    logits = np.asarray(logits)
+    predictions = pd.DataFrame(
+        {
+            "sentence_pair_id": sentence_pair_ids,
+            "label": np.asarray(labels),
+            "prediction": np.argmax(logits, axis=-1),
+            "probability_entailment": softmax(logits)[:, 1],
+            "difficulty_level": difficulty_levels,
+        }
+    )
+    if final_logits is not None:
+        final_logits = np.asarray(final_logits)
+        predictions["prediction_final"] = np.argmax(final_logits, axis=-1)
+        predictions["probability_entailment_final"] = softmax(final_logits)[:, 1]
+    predictions.to_csv(path, index=False)
+    logger.info("Saved test predictions to %s", path)
 
 
 def compute_metrics(
@@ -278,10 +494,7 @@ def compute_metrics(
     logits, labels = eval_pred
     logger.debug("Computing evaluation metrics for %d predictions", len(labels))
     predictions = np.argmax(logits, axis=-1)
-
-    shifted_logits = logits - np.max(logits, axis=-1, keepdims=True)
-    probabilities = np.exp(shifted_logits)
-    probabilities /= np.sum(probabilities, axis=-1, keepdims=True)
+    probabilities = softmax(logits)
 
     accuracy_result = load_metric("accuracy").compute(
         predictions=predictions,

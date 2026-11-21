@@ -1,7 +1,7 @@
 [project]
 name = "curriculum-learning"
 version = "0.1.0"
-description = "Add your description here"
+description = "Curriculum learning versus baseline fine-tuning for ASSIN2 entailment"
 readme = "README.md"
 authors = [
     { name = "Felipe Kelemen Bernardino", email = "felipe.kelemen02@gmail.com" }
@@ -29,6 +29,7 @@ dependencies = [
 [project.scripts]
 curriculum-learning = "curriculum_learning:main"
 app = "curriculum_learning.gradio_app:main"
+curriculum-results = "curriculum_learning.results:main"
 
 [build-system]
 requires = ["uv_build>=0.12.15,<0.13.0"]
@@ -45,3 +46,7 @@ dev = [
 
 [tool.uv.sources]
 lang-complexity = { git = "https://github.com/HiperDev42/lang_complexity.git", rev = "main" }
+
+[tool.ruff.lint.isort]
+# A local `wandb/` run directory would otherwise be classified as first-party.
+known-third-party = ["wandb"]

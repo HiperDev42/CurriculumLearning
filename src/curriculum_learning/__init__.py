@@ -34,6 +34,16 @@ def main(cfg: DictConfig) -> None:
 
     run_training(training_config)
 
+    # With --multirun, jobs share this process: release the previous model's
+    # GPU memory before the next job loads its own.
+    import gc
+
+    import torch
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
 
 if __name__ == "__main__":
     main()

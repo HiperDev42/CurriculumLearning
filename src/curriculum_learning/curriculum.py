@@ -80,6 +80,7 @@ class CurriculumSampler(Sampler):
         self.stage_boundaries = np.cumsum(stage_epoch_counts)
         self.seed = seed
         self.epoch = 0
+        self._logged_stage: int | None = None
 
     @staticmethod
     def _assign_levels(
@@ -97,11 +98,14 @@ class CurriculumSampler(Sampler):
         return counts
 
     def set_epoch(self, epoch: int) -> None:
+        # Trainer may call this more than once per epoch (dataloader and
+        # sampler), so log only actual stage changes.
         stage = self.current_stage(epoch)
-        if epoch == 0 or stage != self.current_stage(epoch - 1):
+        if stage != self._logged_stage:
             logger.info(
                 "Curriculum sampler entering stage=%d at epoch=%d", stage, epoch
             )
+            self._logged_stage = stage
         self.epoch = epoch
 
     def current_stage(self, epoch: int | None = None) -> int:
