@@ -21,6 +21,7 @@ from curriculum_learning.data import (
     calculate_difficulty,
     heuristic_functions,
     load_base_dataset,
+    pair_word_count,
     tokenize_dataset,
 )
 
@@ -56,6 +57,8 @@ class TrainingConfig:
     curriculum_learning: bool = False
     heuristic_fn: str = "word_count"
     complexity_metric: str = "pragmatic_deletion_bzip2"
+    difficulty_seed: int = 0
+    metric_repeats: int = 100
     higher_is_harder: bool = True
     num_levels: int = 3
     save_total_limit: int = 2
@@ -137,17 +140,22 @@ def run_training(
     base_dataset = load_base_dataset(config.dataset_revision)
     heuristic_fn = heuristic_functions[config.heuristic_fn]
 
-    def difficulty_levels_for(split: str) -> np.ndarray:
-        split_dataset = base_dataset[split]
-        difficulty = calculate_difficulty(
-            cast(pd.DataFrame, split_dataset.to_pandas()),
+    def difficulty_for(dataset) -> pd.Series:
+        return calculate_difficulty(
+            cast(pd.DataFrame, dataset.to_pandas()),
             heuristic_fn=heuristic_fn,
             metric_name=config.complexity_metric,
             heuristic_name=config.heuristic_fn,
-            dataset_fingerprint=split_dataset._fingerprint,
+            dataset_fingerprint=dataset._fingerprint,
             cache_dir=config.output_dir.parent / ".cache" / "difficulty",
             seed=config.seed,
+            difficulty_seed=config.difficulty_seed,
+            metric_repeats=config.metric_repeats,
         )
+
+    def difficulty_levels_for(split: str) -> np.ndarray:
+        split_dataset = base_dataset[split]
+        difficulty = difficulty_for(split_dataset)
         return assign_difficulty_levels(
             difficulty,
             num_levels=config.num_levels,
@@ -226,16 +234,8 @@ def run_training(
             config.complexity_metric,
         )
 
-        heuristic_fn = heuristic_functions[config.heuristic_fn]
-        difficulty = calculate_difficulty(
-            cast(pd.DataFrame, base_train_dataset.to_pandas()),
-            heuristic_fn=heuristic_fn,
-            metric_name=config.complexity_metric,
-            heuristic_name=config.heuristic_fn,
-            dataset_fingerprint=base_train_dataset._fingerprint,
-            cache_dir=config.output_dir.parent / ".cache" / "difficulty",
-            seed=config.seed,
-        )
+        train_frame = cast(pd.DataFrame, base_train_dataset.to_pandas())
+        difficulty = difficulty_for(base_train_dataset)
 
         logger.info("Using curriculum learning for training")
         trainer = CurriculumTrainer(
@@ -254,6 +254,15 @@ def run_training(
                 num_levels=config.num_levels,
             ),
         )
+        # The curriculum actually trained on, to check e.g. length confounding.
+        pd.DataFrame(
+            {
+                "sentence_pair_id": train_frame["sentence_pair_id"],
+                "difficulty": difficulty.to_numpy(),
+                "difficulty_level": trainer.curriculum_sampler.difficulty_levels,
+                "word_count": pair_word_count(train_frame).to_numpy(),
+            }
+        ).to_csv(config.output_dir / "train_difficulty.csv", index=False)
     else:
         logger.info("Using standard training")
         trainer = Trainer(
@@ -328,6 +337,9 @@ def run_training(
             test_output.label_ids,
             test_levels,
             final_logits=final_logits,
+            word_counts=pair_word_count(
+                cast(pd.DataFrame, base_dataset["test"].to_pandas())
+            ).to_numpy(),
         )
         best_validation_metrics = next(
             (
@@ -462,6 +474,7 @@ def save_test_predictions(
     labels,
     difficulty_levels: np.ndarray,
     final_logits=None,
+    word_counts=None,
 ) -> None:
     """Save per-example test outputs so results can be re-analysed later.
 
@@ -482,6 +495,8 @@ def save_test_predictions(
         final_logits = np.asarray(final_logits)
         predictions["prediction_final"] = np.argmax(final_logits, axis=-1)
         predictions["probability_entailment_final"] = softmax(final_logits)[:, 1]
+    if word_counts is not None:
+        predictions["word_count"] = word_counts
     predictions.to_csv(path, index=False)
     logger.info("Saved test predictions to %s", path)
 

@@ -34,6 +34,13 @@ devem permitir entender e reproduzir essas comparacoes.
 - O curriculo calcula um escore de dificuldade para cada exemplo. A heuristica
   inicial ordena os exemplos; em grupos de ate 250 exemplos, a metrica de
   complexidade configurada avalia o texto combinado de premissas e hipoteses.
+  As metricas degradam o texto aleatoriamente com o `random` global: cada
+  grupo e pontuado `metric_repeats` vezes (padrao 100) e o escore e a media,
+  com o RNG semeado por grupo a partir de `difficulty_seed` (padrao 0, fixo
+  entre seeds de treino) e restaurado depois. Com 1 repeticao, as metricas
+  `pragmatic_*` eram praticamente ruido. A maioria das metricas se
+  correlaciona com o comprimento das frases porque os grupos sao formados
+  pela heuristica (veja o README).
   Todos os exemplos de um grupo recebem o mesmo escore, entao o numero de
   escores distintos e o numero de grupos: 26 no treino (6500 exemplos), 10 no
   teste (2448) e apenas 2 na validacao (500). Empates sao desfeitos pela ordem
@@ -113,10 +120,16 @@ escalonamento em etapas (amostragem com reposicao nas primeiras etapas).
   cada variante com o baseline de mesma seed, modelo e epocas; a acuracia por
   nivel do baseline e recalculada nos niveis de teste da variante via
   `test_predictions.csv`.
-- `scripts/run_final_experiments.sh`: roda os quatro metodos da comparacao
-  final (baseline, curriculo, curriculo aleatorio, anticurriculo) com as
-  mesmas seeds e depois `curriculum-results`; `INCLUDE_BASELINE=0` pula o
-  baseline ao variar `num_levels`/`complexity_metric`.
+- `scripts/run_final_experiments.sh`: comparacao final entre metricas de
+  complexidade (o foco do projeto; heuristicas so formam os grupos): baseline,
+  um curriculo por metrica de `METRICS` (as quatro `*_bzip2`), controle com
+  grupos aleatorios e controle so de comprimento
+  (`morphology_replacement_none`), mesmas seeds, depois `curriculum-results`.
+  `INCLUDE_BASELINE=0`/`INCLUDE_CONTROLS=0` pulam o que ja existe.
+- Execucoes com curriculo salvam `train_difficulty.csv` (escore, nivel e
+  numero de palavras por exemplo de treino); `test_predictions.csv` inclui
+  `word_count`; `curriculum-results` mostra palavras por nivel para medir o
+  confundimento com comprimento.
 - `src/curriculum_learning/train.py`: configuracao, montagem e execucao do
   treinamento, metricas e resumo final.
 - `src/curriculum_learning/data.py`: carregamento dos dados, calculo e cache

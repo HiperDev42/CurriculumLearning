@@ -211,6 +211,35 @@ def compare_with_baseline(runs: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def level_lengths(runs: pd.DataFrame) -> pd.DataFrame:
+    """Mean sentence length (words) per difficulty level, per method.
+
+    Most complexity metrics correlate with length because examples are
+    grouped by a length heuristic; this shows how much each curriculum is
+    just a length ordering. Train levels are the curriculum itself.
+    """
+    rows = []
+    for key, group_runs in runs.groupby(SUMMARY_COLUMNS, dropna=False):
+        run_dir = Path(group_runs.iloc[0]["run_dir"])
+        row = dict(zip(SUMMARY_COLUMNS, key, strict=True))
+        for split, file_name in (
+            ("train", "train_difficulty.csv"),
+            ("test", PREDICTIONS_FILE),
+        ):
+            path = run_dir / file_name
+            if not path.exists():
+                continue
+            frame = pd.read_csv(path)
+            if "word_count" not in frame:
+                continue
+            by_level = frame.groupby("difficulty_level")["word_count"].mean()
+            row[f"{split}_words_by_level"] = " / ".join(
+                f"{value:.1f}" for value in by_level
+            )
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -226,7 +255,7 @@ def main() -> None:
     parser.add_argument(
         "--save",
         type=Path,
-        help="Directory to write runs.csv, summary.csv, pairs.csv and comparison.csv",
+        help="Directory to write the tables above as CSV files",
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -248,6 +277,13 @@ def main() -> None:
             sep="",
         )
         print("Mean/std across seeds\n", summary.to_string(index=False), "\n", sep="")
+        lengths = level_lengths(runs)
+        print(
+            "Mean words per difficulty level (easiest first)\n",
+            lengths.to_string(index=False),
+            "\n",
+            sep="",
+        )
         if not comparison.empty:
             print(
                 "Test accuracy vs baseline, paired by seed (final_*: last-epoch "
@@ -263,6 +299,7 @@ def main() -> None:
         summary.to_csv(args.save / "summary.csv", index=False)
         pairs.to_csv(args.save / "pairs.csv", index=False)
         comparison.to_csv(args.save / "comparison.csv", index=False)
+        lengths.to_csv(args.save / "level_lengths.csv", index=False)
         print(f"\nSaved CSV files to {args.save}")
 
 

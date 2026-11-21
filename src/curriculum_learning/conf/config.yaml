@@ -21,6 +21,11 @@ seed: 42
 curriculum_learning: false
 heuristic_fn: word_count
 complexity_metric: pragmatic_deletion_bzip2
+# The complexity metrics degrade text at random: each group's score is the
+# mean of metric_repeats runs, seeded by difficulty_seed (fixed across training
+# seeds, so every seed trains on the same curriculum).
+difficulty_seed: 0
+metric_repeats: 100
 higher_is_harder: true
 num_levels: 3
 # Checkpoints kept during training (the best one is never removed); each holds

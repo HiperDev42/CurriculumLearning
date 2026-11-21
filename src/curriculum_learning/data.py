@@ -39,6 +39,11 @@ heuristic_functions = {
 }
 
 
+def pair_word_count(dataframe: pd.DataFrame) -> pd.Series:
+    """Words in premise + hypothesis, used to check length confounding."""
+    return dataframe.apply(heuristic_functions["word_count"], axis=1).astype(int)
+
+
 def calculate_difficulty(
     dataframe: pd.DataFrame,
     heuristic_fn: Callable = heuristic_functions["word_count"],
@@ -48,9 +53,23 @@ def calculate_difficulty(
     dataset_fingerprint: str | None = None,
     cache_dir: Path | None = None,
     seed: int | None = None,
+    difficulty_seed: int = 0,
+    metric_repeats: int = 100,
 ) -> pd.Series:
+    """Score each example by the complexity of its group of examples.
+
+    The heuristic orders the examples; each group of ``group_size`` consecutive
+    examples gets the configured complexity metric of its combined text. The
+    ``lang-complexity`` metrics degrade the text at random (via the global
+    ``random`` module), so each group is scored ``metric_repeats`` times and
+    averaged, with the global RNG seeded per group from ``difficulty_seed``:
+    scores are reproducible and do not depend on what ran before. ``seed`` only
+    drives the ``random`` heuristic.
+    """
     df = dataframe
     group_size = 250
+    if metric_repeats < 1:
+        raise ValueError(f"metric_repeats must be >= 1, got {metric_repeats}")
 
     if metric_name not in complexities:
         raise ValueError(f"Metric '{metric_name}' is not available in complexities.")
@@ -71,7 +90,9 @@ def calculate_difficulty(
     cache_path: Path | None = None
     if cache_dir is not None:
         cache_key_data = {
-            "schema": 1,
+            "schema": 2,
+            "difficulty_seed": difficulty_seed,
+            "metric_repeats": metric_repeats,
             "dataset_fingerprint": dataset_fingerprint,
             "heuristic": heuristic_name,
             "metric": metric_name,
@@ -103,15 +124,24 @@ def calculate_difficulty(
         heuristic_score = df.apply(lambda _: rng.random(), axis=1)
     else:
         heuristic_score = df.apply(heuristic_fn, axis=1)
-    sorted_index = heuristic_score.sort_values().index
+    # Stable: ties (common for counts) keep the dataset order.
+    sorted_index = heuristic_score.sort_values(kind="stable").index
 
     difficulty = pd.Series(index=df.index, dtype=float, name="difficulty")
 
-    for start in range(0, len(sorted_index), group_size):
-        group_index = sorted_index[start : start + group_size]
-        group = df.loc[group_index]
-        text = "\n".join(group["premise"].tolist() + group["hypothesis"].tolist())
-        difficulty.loc[group_index] = metric_fn(text)
+    random_state = random.getstate()
+    try:
+        for start in range(0, len(sorted_index), group_size):
+            group_index = sorted_index[start : start + group_size]
+            group = df.loc[group_index]
+            text = "\n".join(group["premise"].tolist() + group["hypothesis"].tolist())
+            random.seed(difficulty_seed * 1_000_003 + start)
+            difficulty.loc[group_index] = float(
+                np.mean([metric_fn(text) for _ in range(metric_repeats)])
+            )
+    finally:
+        # Leave the caller's RNG (seeded for training) untouched.
+        random.setstate(random_state)
 
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)

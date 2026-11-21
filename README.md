@@ -171,25 +171,32 @@ são 5 épocas por etapa com 3 níveis, 3 com 5 níveis e 7/8 com 2 níveis. Par
 mais de 5 níveis, aumente as épocas (por exemplo, 30) e use o mesmo valor no
 baseline; o currículo exige `num_train_epochs >= num_levels`.
 
-O script abaixo roda os quatro métodos (baseline, currículo, currículo
-aleatório e anticurrículo) com as seeds 1 a 5, cerca de 4 horas no total, e
-mostra a tabela de resultados ao final. Overrides extras são repassados a
-todas as execuções, e `SEEDS` muda as seeds:
+O script abaixo compara métricas de complexidade (seeds 1 a 5, 3 níveis, 15
+épocas; 35 execuções, cerca de 6,5 horas) e mostra a tabela de resultados ao
+final:
+
+| Método | Grupo | Papel |
+| --- | --- | --- |
+| Baseline | `baseline` | Referência sem currículo |
+| Currículo por métrica | `curriculum-word_count-<métrica>-3levels` | Uma por métrica de `METRICS`: `morphology_deletion_bzip2`, `syntactic_deletion_bzip2`, `pragmatic_deletion_bzip2`, `morphology_replacement_bzip2` |
+| Controle: grupos aleatórios | `curriculum-random-pragmatic_deletion_bzip2-3levels` | Mesmas etapas, grupos sorteados: isola o efeito de treinar em etapas |
+| Controle: só comprimento | `curriculum-word_count-morphology_replacement_none-3levels` | Sem compressão, ordena praticamente por comprimento (frases longas primeiro): mostra se uma métrica faz mais que ordenar por tamanho |
 
 ```bash
 scripts/run_final_experiments.sh
 ```
 
-Para variar o número de níveis ou a métrica de complexidade, não é preciso
-treinar o baseline de novo; `INCLUDE_BASELINE=0` roda só os currículos, e
-listas separadas por vírgula viram sweeps:
+Overrides extras são repassados a todas as execuções. `SEEDS` e `METRICS`
+mudam as seeds e as métricas; `INCLUDE_BASELINE=0` e `INCLUDE_CONTROLS=0`
+pulam o baseline e os controles, por exemplo para acrescentar métricas ou
+números de níveis sem retreinar o que já existe:
 
 ```bash
-INCLUDE_BASELINE=0 scripts/run_final_experiments.sh num_levels=2,5
+INCLUDE_BASELINE=0 INCLUDE_CONTROLS=0 METRICS=morphology_deletion_gzip scripts/run_final_experiments.sh
 ```
 
 ```bash
-INCLUDE_BASELINE=0 scripts/run_final_experiments.sh complexity_metric=syntactic_deletion_bzip2
+INCLUDE_BASELINE=0 scripts/run_final_experiments.sh num_levels=2,5
 ```
 
 ### Resultados
@@ -202,6 +209,12 @@ de épocas; a acurácia por nível do baseline é recalculada sobre os níveis d
 teste da própria variante (cruzando os `test_predictions.csv` por
 `sentence_pair_id`), então um baseline por seed serve para todos os números
 de níveis e métricas.
+
+A tabela "Mean words per difficulty level" mostra o comprimento médio das
+frases (premissa + hipótese) em cada nível do currículo de treino
+(`train_difficulty.csv`, salvo nas execuções com currículo) e do teste
+(coluna `word_count` de `test_predictions.csv`), para avaliar quanto de cada
+currículo é só uma ordenação por comprimento.
 
 #### Viés de seleção do checkpoint
 
@@ -275,6 +288,31 @@ com a mesma regra de particionamento usada pelo sampler de currículo. A
 avaliação final do teste também registra acurácia por nível (`test_accuracy_level_0`,
 etc.); seus níveis são calculados separadamente, sem reutilizar os grupos da
 validação.
+
+### Métricas de complexidade
+
+`complexity_metric` aceita as 12 métricas do `lang-complexity`, combinações de
+`morphology_deletion`, `syntactic_deletion`, `pragmatic_deletion` ou
+`morphology_replacement` com `_gzip`, `_bzip2` ou `_none` (sem compressão, útil
+como controle). Todas degradam o texto de forma aleatória (apagam 10% dos
+caracteres, palavras ou linhas, ou recodificam as palavras) e comparam os
+tamanhos comprimidos do original e do degradado. Por isso cada grupo é pontuado
+`metric_repeats` vezes (padrão 100) e o escore é a média, com o gerador global
+semeado por grupo a partir de `difficulty_seed` (padrão 0, igual para todas as
+seeds de treino, que assim usam o mesmo currículo). O cálculo não depende do
+que rodou antes nem altera o estado aleatório do treino, e o cache inclui os
+dois parâmetros.
+
+No treino do ASSIN2 (agrupamento por `word_count`, 3 níveis), com 100
+repetições, trocar `difficulty_seed` mantém 79–100% dos exemplos no mesmo nível
+para todas as métricas; com uma única repetição, as métricas `pragmatic_*` e
+`syntactic_deletion_none` ficavam próximas do acaso (28–64%). Como os grupos
+são formados pela heurística, a maioria das métricas se correlaciona com o
+comprimento das frases (Spearman entre escore e comprimento médio do grupo de
+−0,99 a +0,91); as menos dependentes do comprimento são
+`morphology_deletion_bzip2` (−0,22) e `pragmatic_deletion_bzip2` (+0,37).
+As métricas morfológicas tratam frases longas como fáceis, e as sintáticas,
+como difíceis.
 
 A métrica de complexidade é calculada por grupos de até 250 exemplos, e todos
 os exemplos de um grupo recebem o mesmo escore. A validação (500 exemplos) tem,

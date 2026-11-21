@@ -4,7 +4,12 @@ import pandas as pd
 import pytest
 
 from curriculum_learning.analysis import get_best_checkpoint
-from curriculum_learning.results import compare_with_baseline, load_runs, summarize
+from curriculum_learning.results import (
+    compare_with_baseline,
+    level_lengths,
+    load_runs,
+    summarize,
+)
 from curriculum_learning.train import check_resumable_config, remove_checkpoints
 
 
@@ -183,3 +188,28 @@ def test_wandb_project_is_read_after_import(monkeypatch):
     monkeypatch.setenv("WANDB_PROJECT_NAME", "set-after-import")
 
     assert wandb_project_name() == "set-after-import"
+
+
+def test_level_lengths_report_train_and_test_lengths(tmp_path):
+    run_dir = write_run(
+        tmp_path,
+        "c",
+        "curriculum-word_count-metric-3levels",
+        1,
+        0.8,
+        predictions={
+            "sentence_pair_id": [1, 2],
+            "label": [0, 1],
+            "prediction": [0, 1],
+            "difficulty_level": [0, 1],
+            "word_count": [10, 20],
+        },
+    )
+    pd.DataFrame({"difficulty_level": [0, 0, 1], "word_count": [4, 6, 30]}).to_csv(
+        run_dir / "train_difficulty.csv", index=False
+    )
+
+    row = level_lengths(load_runs(tmp_path)).iloc[0]
+
+    assert row["train_words_by_level"] == "5.0 / 30.0"
+    assert row["test_words_by_level"] == "10.0 / 20.0"
